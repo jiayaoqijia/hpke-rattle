@@ -1,0 +1,54 @@
+// Copyright 2026 The hpke-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Single-shot encryption, section 6 of the RFC: a setup and one message.
+
+use rand_core::CryptoRng;
+
+use crate::HpkeError;
+use crate::aead::Aead;
+use crate::kem::{EncappedKey, PrivateKey, PublicKey};
+use crate::op_mode::{OpModeR, OpModeS};
+use crate::setup::{setup_receiver, setup_sender_with_rng};
+
+/// Seal of a new sender's context: the encapsulated key and the ciphertext.
+pub fn single_shot_seal_with_rng<A: Aead, R: CryptoRng>(
+    mode: &OpModeS,
+    pk_recip: &PublicKey,
+    info: &[u8],
+    plaintext: &[u8],
+    aad: &[u8],
+    csprng: &mut R,
+) -> Result<(EncappedKey, Vec<u8>), HpkeError>
+    ensures {
+        (ikm : List ℕ) × (length ikm ≡ 32) × R-TryRng.gives_bytes csprng.old ikm csprng.new
+          × (result ≡ specs.single_seal A-Aead.ID mode.now pk_recip.now info.now ikm aad.now plaintext.now)
+    }
+{
+    match setup_sender_with_rng::<A, R>(mode, pk_recip, info, csprng) {
+        Ok((enc, mut ctx)) => match ctx.seal(plaintext, aad) {
+            Ok(ct) => Ok((enc, ct)),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// Open of a new receiver's context: the plaintext.
+pub fn single_shot_open<A: Aead>(
+    mode: &OpModeR,
+    sk_recip: &PrivateKey,
+    encapped_key: &EncappedKey,
+    info: &[u8],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, HpkeError>
+    ensures {
+        result ≡ specs.single_open A-Aead.ID mode.now sk_recip.now encapped_key.now info.now aad.now ciphertext.now
+    }
+{
+    match setup_receiver::<A>(mode, sk_recip, encapped_key, info) {
+        Ok(mut ctx) => ctx.open(ciphertext, aad),
+        Err(e) => Err(e),
+    }
+}

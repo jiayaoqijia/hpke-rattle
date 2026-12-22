@@ -1,0 +1,9 @@
+-- Copyright 2026 The hpke-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The spec: RFC 9180 in `Rfc`, and its laws in `Lemmas`.
+
+pub mod Lemmas
+pub mod Rfc
+pub from Rfc use *
+pub from Lemmas use *

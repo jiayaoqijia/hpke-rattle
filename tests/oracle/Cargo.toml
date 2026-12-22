@@ -1,0 +1,11 @@
+# Writes cases for the vector test, with what the Rust crate gives.
+[package]
+name = "oracle"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "x25519", "aes", "chacha"] }
+rand_core = { version = "0.10.1", default-features = false }

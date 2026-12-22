@@ -1,0 +1,12 @@
+{
+  "name": "hpke-rattle",
+  "version": "0.1.0",
+  "description": "Use hpke-rattle, Hybrid Public Key Encryption (RFC 9180) with proofs, for Rattle.",
+  "author": {
+    "name": "jiayaoqijia",
+    "url": "https://github.com/jiayaoqijia"
+  },
+  "license": "GPL-3.0-only",
+  "homepage": "https://github.com/jiayaoqijia/hpke-rattle",
+  "repository": "https://github.com/jiayaoqijia/hpke-rattle"
+}

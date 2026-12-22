@@ -1,0 +1,267 @@
+-- Copyright 2026 The hpke-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- HPKE of RFC 9180, in its words, for the suites of DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and the AEADs AES-128-GCM,
+-- AES-256-GCM and ChaCha20Poly1305. Section numbers are those of the RFC.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from std.Option use none, some
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.hkdf_sha2.specs use expand, extract
+from Rattle.hmac_sha2.specs use hmac
+from Rattle.sha256.specs use sha256
+from Rattle.aes_core.specs.Fips use sum
+pub from Rattle.x25519_dalek.specs use all_zero, clamped, public_key, x25519
+pub from Rattle.x25519_dalek.specs.Lemmas.Bytes use AreBytes
+pub from Rattle.aes_gcm.specs use Blocks
+from Rattle.aes_gcm.specs use fits, seal as gcm_seal, unseal as gcm_unseal
+from Rattle.chacha20poly1305.specs use P_MAX, seal as chacha_seal, unseal as chacha_unseal
+from Rattle.hpke.types use
+    HpkeError, DecapError, EncapError, KdfOutputTooLong, MessageLimitReached, OpenError, SealError
+
+-- ---- Labels, as bytes
+
+-- "HPKE-v1"
+abbrev pub VERSION : List ℕ
+VERSION = [ 72, 80, 75, 69, 45, 118, 49 ]
+
+-- "eae_prk"
+abbrev pub EAE_PRK : List ℕ
+EAE_PRK = [ 101, 97, 101, 95, 112, 114, 107 ]
+
+-- "shared_secret"
+abbrev pub SHARED_SECRET : List ℕ
+SHARED_SECRET = [ 115, 104, 97, 114, 101, 100, 95, 115, 101, 99, 114, 101, 116 ]
+
+-- "psk_id_hash"
+abbrev pub PSK_ID_HASH : List ℕ
+PSK_ID_HASH = [ 112, 115, 107, 95, 105, 100, 95, 104, 97, 115, 104 ]
+
+-- "info_hash"
+abbrev pub INFO_HASH : List ℕ
+INFO_HASH = [ 105, 110, 102, 111, 95, 104, 97, 115, 104 ]
+
+-- "secret"
+abbrev pub SECRET : List ℕ
+SECRET = [ 115, 101, 99, 114, 101, 116 ]
+
+-- "key"
+abbrev pub KEY : List ℕ
+KEY = [ 107, 101, 121 ]
+
+-- "base_nonce"
+abbrev pub BASE_NONCE : List ℕ
+BASE_NONCE = [ 98, 97, 115, 101, 95, 110, 111, 110, 99, 101 ]
+
+-- "exp"
+abbrev pub EXP : List ℕ
+EXP = [ 101, 120, 112 ]
+
+-- "sec"
+abbrev pub SEC : List ℕ
+SEC = [ 115, 101, 99 ]
+
+-- "dkp_prk"
+abbrev pub DKP_PRK : List ℕ
+DKP_PRK = [ 100, 107, 112, 95, 112, 114, 107 ]
+
+-- "sk"
+abbrev pub SK : List ℕ
+SK = [ 115, 107 ]
+
+-- ---- Section 4: LabeledExtract and LabeledExpand with HKDF-SHA256, whose Nh is 32
+
+-- suite_id of the KEM, "KEM" and I2OSP(0x0020, 2)
+abbrev pub KEM_SUITE : List ℕ
+KEM_SUITE = [ 75, 69, 77, 0, 32 ]
+
+-- suite_id of HPKE, "HPKE" and the ids of the KEM, of the KDF and of the AEAD, in 2 bytes each
+abbrev pub suite : ℕ → List ℕ
+suite aead = [ 72, 80, 75, 69, 0, 32, 0, 1 ] ++ big_endian 2 aead
+
+abbrev pub labeled_extract : (suite salt label ikm : List ℕ) → List ℕ
+labeled_extract suite salt label ikm = extract (hmac sha256 64) 32 salt (VERSION ++ suite ++ label ++ ikm)
+
+abbrev pub labeled_expand : (suite prk label info : List ℕ) → ℕ → List ℕ
+labeled_expand suite prk label info L =
+    expand (hmac sha256 64) 32 prk (big_endian 2 L ++ VERSION ++ suite ++ label ++ info) L
+
+-- ---- Section 4.1 and 7.1: DHKEM(X25519, HKDF-SHA256)
+
+abbrev pub extract_and_expand : (dh kem_context : List ℕ) → List ℕ
+extract_and_expand dh kem_context =
+    labeled_expand KEM_SUITE (labeled_extract KEM_SUITE [] EAE_PRK dh) SHARED_SECRET kem_context 32
+
+-- Section 7.1.3: DeriveKeyPair gives this private key, clamped as DeserializePrivateKey clamps (section 7.1.2).
+abbrev pub derive_sk : List ℕ → List ℕ
+derive_sk ikm = clamped (labeled_expand KEM_SUITE (labeled_extract KEM_SUITE [] DKP_PRK ikm) SK [] 32)
+
+-- Encap and AuthEncap with the ephemeral private key `sk_e`: the shared secret and enc. `sender` is the sender's key
+-- pair in the modes auth and auth_psk. A Diffie-Hellman result of 32 zeros is refused, as section 7.1.4 says.
+abbrev pub encap : (pk_r : List ℕ) (sender : Option (List ℕ × List ℕ)) (sk_e : List ℕ) → Result (List ℕ × List ℕ) HpkeError
+encap pk_r sender sk_e = elim sender [
+  | none ↦
+      cond (all_zero (x25519 sk_e pk_r)) (Err EncapError)
+        (Ok (extract_and_expand (x25519 sk_e pk_r) (public_key sk_e ++ pk_r), public_key sk_e))
+  | some s ↦
+      cond (all_zero (x25519 sk_e pk_r) || all_zero (x25519 s.0 pk_r)) (Err EncapError)
+        (Ok (extract_and_expand (x25519 sk_e pk_r ++ x25519 s.0 pk_r) (public_key sk_e ++ pk_r ++ s.1),
+             public_key sk_e))
+]
+
+-- Decap and AuthDecap: the shared secret. `sender` is the sender's public key in the modes auth and auth_psk.
+abbrev pub decap : (sk_r : List ℕ) (sender : Option (List ℕ)) (enc : List ℕ) → Result (List ℕ) HpkeError
+decap sk_r sender enc = elim sender [
+  | none ↦
+      cond (all_zero (x25519 sk_r enc)) (Err DecapError)
+        (Ok (extract_and_expand (x25519 sk_r enc) (enc ++ public_key sk_r)))
+  | some pk_s ↦
+      cond (all_zero (x25519 sk_r enc) || all_zero (x25519 sk_r pk_s)) (Err DecapError)
+        (Ok (extract_and_expand (x25519 sk_r enc ++ x25519 sk_r pk_s) (enc ++ public_key sk_r ++ pk_s)))
+]
+
+-- ---- Section 5.1: the key schedule
+
+-- The AEADs 0x0001, 0x0002 and 0x0003, and the length Nk of their keys. Nn is 12 for all three.
+abbrev pub Supported : ℕ → Type 0
+Supported aead = (aead ≡ 1) ⊎ (aead ≡ 2) ⊎ (aead ≡ 3)
+
+abbrev pub key_size : ℕ → ℕ
+key_size aead = cond (eqb aead 1) 16 32
+
+-- A context of either side: the AEAD, its key, the base nonce, the exporter secret, the sequence number, and whether
+-- the sequence number has run out.
+pub record Ctx : Type 0 where
+  pub aead : ℕ
+  pub key : List ℕ
+  pub base_nonce : List ℕ
+  pub exporter : List ℕ
+  pub seq : ℕ
+  pub overflowed : Bool
+
+abbrev pub schedule_context : (aead mode : ℕ) (info psk_id : List ℕ) → List ℕ
+schedule_context aead mode info psk_id =
+    [ mode ] ++ labeled_extract (suite aead) [] PSK_ID_HASH psk_id ++ labeled_extract (suite aead) [] INFO_HASH info
+
+abbrev pub schedule_secret : (aead : ℕ) (shared psk : List ℕ) → List ℕ
+schedule_secret aead shared psk = labeled_extract (suite aead) shared SECRET psk
+
+abbrev pub key_schedule : (aead mode : ℕ) (shared info psk psk_id : List ℕ) → Ctx
+key_schedule aead mode shared info psk psk_id = record {
+  aead = aead;
+  key = labeled_expand (suite aead) (schedule_secret aead shared psk) KEY (schedule_context aead mode info psk_id)
+    (key_size aead);
+  base_nonce = labeled_expand (suite aead) (schedule_secret aead shared psk) BASE_NONCE
+    (schedule_context aead mode info psk_id) 12;
+  exporter = labeled_expand (suite aead) (schedule_secret aead shared psk) EXP (schedule_context aead mode info psk_id) 32;
+  seq = 0;
+  overflowed = false;
+}
+
+-- What a sender's mode holds: the mode's id (0 base, 1 psk, 2 auth, 3 auth_psk), the PSK and its id (empty in the
+-- modes base and auth), and in the modes auth and auth_psk the sender's private and public key.
+pub record ModeS : Type 0 where
+  pub id : ℕ
+  pub psk : List ℕ
+  pub psk_id : List ℕ
+  pub sender : Option (List ℕ × List ℕ)
+
+-- The same for a receiver, which knows the sender's public key only.
+pub record ModeR : Type 0 where
+  pub id : ℕ
+  pub psk : List ℕ
+  pub psk_id : List ℕ
+  pub sender : Option (List ℕ)
+
+-- What the key schedule makes of the sender's result of Encap: enc and the context.
+abbrev pub after_encap : (aead : ℕ) (mode : ModeS) (info : List ℕ) → Result (List ℕ × List ℕ) HpkeError
+    → Result (List ℕ × Ctx) HpkeError
+after_encap aead mode info (Ok it) = Ok (it.1, key_schedule aead mode.id it.0 info mode.psk mode.psk_id)
+after_encap aead mode info (Err e) = Err e
+
+-- What the key schedule makes of the receiver's result of Decap: the context.
+abbrev pub after_decap : (aead : ℕ) (mode : ModeR) (info : List ℕ) → Result (List ℕ) HpkeError → Result Ctx HpkeError
+after_decap aead mode info (Ok shared) = Ok (key_schedule aead mode.id shared info mode.psk mode.psk_id)
+after_decap aead mode info (Err e) = Err e
+
+-- SetupBaseS and the others, with the ephemeral key that DeriveKeyPair makes of `ikm`: enc and the context.
+abbrev pub setup_s : (aead : ℕ) (mode : ModeS) (pk_r info ikm : List ℕ) → Result (List ℕ × Ctx) HpkeError
+setup_s aead mode pk_r info ikm = after_encap aead mode info (encap pk_r mode.sender (derive_sk ikm))
+
+-- SetupBaseR and the others: the context.
+abbrev pub setup_r : (aead : ℕ) (mode : ModeR) (sk_r enc info : List ℕ) → Result Ctx HpkeError
+setup_r aead mode sk_r enc info = after_decap aead mode info (decap sk_r mode.sender enc)
+
+-- ---- Section 5.2: sealing and opening
+
+-- ComputeNonce: the base nonce xor I2OSP(seq, Nn).
+abbrev pub nonce : (base : List ℕ) (seq : ℕ) → List ℕ
+nonce base seq = sum base (big_endian 12 seq)
+
+-- The AEAD's Seal and Open, and whether a text and additional data are short enough for its implementation.
+abbrev pub aead_seal : (aead : ℕ) (key nonce aad pt : List ℕ) → List ℕ
+aead_seal aead key nonce aad pt = cond (eqb aead 3) (chacha_seal key nonce aad pt) (gcm_seal key nonce aad pt)
+
+abbrev pub aead_open : (aead : ℕ) (key nonce aad ct : List ℕ) → Option (List ℕ)
+aead_open aead key nonce aad ct = cond (eqb aead 3) (chacha_unseal key nonce aad ct) (gcm_unseal key nonce aad ct)
+
+abbrev pub aead_fits : (aead : ℕ) (pt aad : List ℕ) → Bool
+aead_fits aead pt aad = cond (eqb aead 3) (ltb (length pt) P_MAX) (fits pt aad)
+
+-- That the key works with AES, as each AES key does: `new` of the AES-GCM ciphers says it.
+abbrev pub Ready : Ctx → Type 0
+Ready ctx = eqb ctx.aead 3 ≡ false → Blocks ctx.key
+
+-- IncrementSeq. As in the crate, the sequence number has 64 bits, and after 2^64 - 1 the context refuses any more.
+abbrev pub next : Ctx → Ctx
+next ctx = cond (eqb ctx.seq (2 ^ 64 - 1)) (record ctx { overflowed = true }) (record ctx { seq = ctx.seq + 1 })
+
+-- Seal: the ciphertext with its tag, and the next context.
+abbrev pub ctx_seal : (ctx : Ctx) (aad pt : List ℕ) → Result (List ℕ) HpkeError × Ctx
+ctx_seal ctx aad pt =
+    cond ctx.overflowed (Err MessageLimitReached, ctx)
+      (cond (aead_fits ctx.aead pt aad)
+        (Ok (aead_seal ctx.aead ctx.key (nonce ctx.base_nonce ctx.seq) aad pt), next ctx)
+        (Err SealError, ctx))
+
+-- Open: the plaintext, and the next context. A ciphertext shorter than a tag is refused first, as in the crate.
+abbrev pub ctx_open : (ctx : Ctx) (aad ct : List ℕ) → Result (List ℕ) HpkeError × Ctx
+ctx_open ctx aad ct =
+    cond (ltb (length ct) 16) (Err OpenError, ctx)
+      (cond ctx.overflowed (Err MessageLimitReached, ctx)
+        (elim (aead_open ctx.aead ctx.key (nonce ctx.base_nonce ctx.seq) aad ct) [
+          | some pt ↦ (Ok pt, next ctx)
+          | none ↦ (Err OpenError, ctx)
+        ]))
+
+-- ---- Section 5.3: the secret export
+
+abbrev pub export : (ctx : Ctx) (exporter_context : List ℕ) (L : ℕ) → List ℕ
+export ctx exporter_context L = labeled_expand (suite ctx.aead) ctx.exporter SEC exporter_context L
+
+-- ---- Keys
+
+-- A private key: 32 bytes.
+abbrev pub Key : List ℕ → Type 0
+Key k = (length k ≡ 32) × AreBytes k
+
+-- ---- Section 6: single-shot encryption
+
+abbrev pub single_seal : (aead : ℕ) (mode : ModeS) (pk_r info ikm aad pt : List ℕ) → Result (List ℕ × List ℕ) HpkeError
+single_seal aead mode pk_r info ikm aad pt = elim (setup_s aead mode pk_r info ikm) [
+  | Ok it ↦ elim (ctx_seal it.1 aad pt).0 [
+      | Ok ct ↦ Ok (it.0, ct)
+      | Err e ↦ Err e
+    ]
+  | Err e ↦ Err e
+]
+
+abbrev pub single_open : (aead : ℕ) (mode : ModeR) (sk_r enc info aad ct : List ℕ) → Result (List ℕ) HpkeError
+single_open aead mode sk_r enc info aad ct = elim (setup_r aead mode sk_r enc info) [
+  | Ok ctx ↦ (ctx_open ctx aad ct).0
+  | Err e ↦ Err e
+]

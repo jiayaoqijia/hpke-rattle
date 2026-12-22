@@ -1,0 +1,65 @@
+-- Copyright 2026 The hpke-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The answers to the goals that the default tactic leaves.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌%◌, ◌/◌, ◌^◌, ◌*◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.aes_core.specs.Fips use sum
+from Rattle.hpke.crate.needs use aead-mix_nonce-returns-goal, kem-clamp-returns-goal, kem-public_of-returns-goal
+from Rattle.x25519_dalek.specs use clamped
+from native.List use get_elem?-eq-get_or, get_or, length, lengths, replicate, set
+from RattleGenerated.Prelude use bit_and, bit_or
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from native.List use get_elem?
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc)
+
+-- I2OSP(n, 12) of a number of 64 bits: four zeros, then its 8 bytes.
+pub big_endian-12 : (n : ℕ) → n < 2 ^ 64 → big_endian 12 n ≡ [ 0, 0, 0, 0 ] ++ big_endian 8 n
+big_endian-12 n small =
+    let a : n / 2 ^ (8 * 11) % 256 ≡ 0 = omega in
+    let b : n / 2 ^ (8 * 10) % 256 ≡ 0 = omega in
+    let c : n / 2 ^ (8 * 9) % 256 ≡ 0 = omega in
+    let d : n / 2 ^ (8 * 8) % 256 ≡ 0 = omega in
+    rw (a, b, c, d) refl
+
+pub aead-mix_nonce-returns {𝓁} : aead-mix_nonce-returns-goal {𝓁}
+unfolding replicate
+aead-mix_nonce-returns known =
+    let len : length known.chunk_at_mut.result.new ≡ 8 =
+      ap length known.end-value ∙ known.to_be_bytes-chunk_at_mut.range-length in
+    let bytes : known.borrow-chunk_at_mut.new ≡ big_endian 12 known.args.seq =
+      known.chunk_at_mut.ensures.after len
+      ∙ ap (λ x. [ 0, 0, 0, 0 ] ++ x ++ []) (known.end-value ∙ known.to_be_bytes-chunk_at_mut.ensures.value)
+      ∙ append-nil _ ∙ sym (big_endian-12 known.args.seq known.ranges.seq) in
+    known.add.ensures.value ∙ ap (sum known.args.base.now) bytes
+
+-- An element as `get_or` gives it.
+or_is : (l : List ℕ) (n v : ℕ) → n < length l → get_elem? l n ≡ some v → get_or l n 0 ≡ v
+or_is l n v lt is = cc (get_elem?-eq-get_or l 0 lt, is)
+
+pub kem-clamp-returns {𝓁} : kem-clamp-returns-goal {𝓁}
+unfolding clamped
+kem-clamp-returns known =
+    let k = known.args.bytes in
+    let v1 = known.element-k.value in
+    let v2 = known.element-k-2.value in
+    let size = known.ranges.bytes-length in
+    let e1 : get_or k 0 0 ≡ v1 = or_is k 0 v1 (omega size) known.element-k.is in
+    let e2 : get_or (set k 0 (bit_and v1 248)) 31 0 ≡ v2 =
+      or_is (set k 0 (bit_and v1 248)) 31 v2 (grind (lengths, size)) known.element-k-2.is in
+    let e3 : get_or (set (set k 0 (bit_and v1 248)) 31 (bit_and v2 127)) 31 0 ≡ known.element-k-3.value =
+      or_is (set (set k 0 (bit_and v1 248)) 31 (bit_and v2 127)) 31 known.element-k-3.value (grind (lengths, size))
+        known.element-k-3.is in
+    sym (rw (e1, e2, e3) refl)
+
+pub kem-public_of-returns {𝓁} : kem-public_of-returns-goal {𝓁}
+unfolding replicate
+kem-public_of-returns known = known.x25519.ensures.value

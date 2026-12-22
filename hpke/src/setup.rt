@@ -1,0 +1,147 @@
+// Copyright 2026 The hpke-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The key schedule and the setup of a context, sections 5.1 to 5.1.4 of the RFC.
+
+use rand_core::CryptoRng;
+
+use core::slice::{chunk_at_mut, copy_chunk_at};
+
+use crate::HpkeError;
+use crate::aead::{Aead, AeadCtxR, AeadCtxS, Context};
+use crate::kdf::{append, labeled_expand, labeled_extract};
+use crate::kem::{EncappedKey, PrivateKey, PublicKey, decap, derive_sk, encap};
+use crate::op_mode::{OpModeR, OpModeS};
+
+/// KeySchedule<ROLE>(mode, shared_secret, info, psk, psk_id) for the AEAD `aead`.
+pub(crate) fn key_schedule(aead: u16, mode: u8, shared: &[u8], info: &[u8], psk: &[u8], psk_id: &[u8]) -> Context
+    requires { specs.Supported aead }
+    ensures { result ≡ specs.key_schedule aead mode shared.now info.now psk.now psk_id.now }
+    ensures ready { specs.Ready result }
+{
+    let mut suite = [72, 80, 75, 69, 0, 32, 0, 1, 0, 0];
+    *chunk_at_mut::<u8, 2>(&mut suite, 8) = aead.to_be_bytes();
+    let empty: [u8; 0] = [];
+    let psk_id_hash = labeled_extract(&empty, &suite, b"psk_id_hash", psk_id);
+    let info_hash = labeled_extract(&empty, &suite, b"info_hash", info);
+    let mut context = Vec::new();
+    append(&mut context, &[mode]);
+    append(&mut context, &psk_id_hash);
+    append(&mut context, &info_hash);
+    let secret = labeled_extract(shared, &suite, b"secret", psk);
+    let mut base_nonce = [0; 12];
+    let _ = labeled_expand(&secret, &suite, b"base_nonce", &context, &mut base_nonce);
+    let mut exporter_secret = [0; 32];
+    let _ = labeled_expand(&secret, &suite, b"exp", &context, &mut exporter_secret);
+    if aead == 1 {
+        let mut key = [0; 16];
+        let _ = labeled_expand(&secret, &suite, b"key", &context, &mut key);
+        Context::new(aead, &key, base_nonce, exporter_secret)
+    } else {
+        let mut key = [0; 32];
+        let _ = labeled_expand(&secret, &suite, b"key", &context, &mut key);
+        Context::new(aead, &key, base_nonce, exporter_secret)
+    }
+}
+
+/// The sender's side once the mode is known.
+fn sender_side<A: Aead>(
+    mode: u8,
+    pk_r: &PublicKey,
+    sender: Option<(PrivateKey, PublicKey)>,
+    sk_e: &[u8; 32],
+    info: &[u8],
+    psk: &[u8],
+    psk_id: &[u8],
+) -> Result<(EncappedKey, AeadCtxS<A>), HpkeError>
+    ensures {
+        result ≡ elim (specs.encap pk_r.now sender sk_e.now) [
+          | Ok it ↦ Ok (it.1, specs.key_schedule A-Aead.ID mode it.0 info.now psk.now psk_id.now)
+          | Err e ↦ Err e
+        ]
+    }
+    ensures ready { (enc : List ℕ) (ctx : specs.Ctx) → result ≡ Ok (enc, ctx) → specs.Ready ctx }
+{
+    match encap(pk_r, sender, sk_e) {
+        Ok((shared, enc)) => {
+            let ctx = key_schedule(A::aead_id(), mode, &shared, info, psk, psk_id);
+            Ok((enc, AeadCtxS::from_context(ctx)))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The sender's setup for `pk_recip`, in the mode `mode`, with an ephemeral key made of 32 bytes of `csprng`: the
+/// encapsulated key to send, and the context. `info` binds the context to what it is for.
+pub fn setup_sender_with_rng<A: Aead, R: CryptoRng>(
+    mode: &OpModeS,
+    pk_recip: &PublicKey,
+    info: &[u8],
+    csprng: &mut R,
+) -> Result<(EncappedKey, AeadCtxS<A>), HpkeError>
+    ensures {
+        (ikm : List ℕ) × (length ikm ≡ 32) × R-TryRng.gives_bytes csprng.old ikm csprng.new
+          × (result ≡ specs.setup_s A-Aead.ID mode.now pk_recip.now info.now ikm) × specs.Key (specs.derive_sk ikm)
+    }
+    ensures ready { (enc : List ℕ) (ctx : specs.Ctx) → result ≡ Ok (enc, ctx) → specs.Ready ctx }
+{
+    let mut ikm = [0; 32];
+    csprng.fill_bytes(&mut ikm);
+    let sk_e = derive_sk(&ikm);
+    let empty: [u8; 0] = [];
+    match mode {
+        OpModeS::Base => sender_side::<A>(0, pk_recip, None, &sk_e, info, &empty, &empty),
+        OpModeS::Psk(bundle) => sender_side::<A>(1, pk_recip, None, &sk_e, info, &bundle.psk, &bundle.psk_id),
+        OpModeS::Auth(keys) => sender_side::<A>(2, pk_recip, Some(*keys), &sk_e, info, &empty, &empty),
+        OpModeS::AuthPsk(keys, bundle) => {
+            sender_side::<A>(3, pk_recip, Some(*keys), &sk_e, info, &bundle.psk, &bundle.psk_id)
+        }
+    }
+}
+
+/// The receiver's side once the mode is known.
+fn receiver_side<A: Aead>(
+    mode: u8,
+    sk_r: &PrivateKey,
+    sender: Option<PublicKey>,
+    enc: &EncappedKey,
+    info: &[u8],
+    psk: &[u8],
+    psk_id: &[u8],
+) -> Result<AeadCtxR<A>, HpkeError>
+    ensures {
+        result ≡ elim (specs.decap sk_r.now sender enc.now) [
+          | Ok shared ↦ Ok (specs.key_schedule A-Aead.ID mode shared info.now psk.now psk_id.now)
+          | Err e ↦ Err e
+        ]
+    }
+    ensures ready { (ctx : specs.Ctx) → result ≡ Ok ctx → specs.Ready ctx }
+{
+    match decap(sk_r, sender, enc) {
+        Ok(shared) => Ok(AeadCtxR::from_context(key_schedule(A::aead_id(), mode, &shared, info, psk, psk_id))),
+        Err(e) => Err(e),
+    }
+}
+
+/// The receiver's setup with its private key `sk_recip`, for the encapsulated key that the sender sent.
+pub fn setup_receiver<A: Aead>(
+    mode: &OpModeR,
+    sk_recip: &PrivateKey,
+    encapped_key: &EncappedKey,
+    info: &[u8],
+) -> Result<AeadCtxR<A>, HpkeError>
+    ensures { result ≡ specs.setup_r A-Aead.ID mode.now sk_recip.now encapped_key.now info.now }
+    ensures ready { (ctx : specs.Ctx) → result ≡ Ok ctx → specs.Ready ctx }
+{
+    let empty: [u8; 0] = [];
+    match mode {
+        OpModeR::Base => receiver_side::<A>(0, sk_recip, None, encapped_key, info, &empty, &empty),
+        OpModeR::Psk(bundle) => {
+            receiver_side::<A>(1, sk_recip, None, encapped_key, info, &bundle.psk, &bundle.psk_id)
+        }
+        OpModeR::Auth(pk) => receiver_side::<A>(2, sk_recip, Some(*pk), encapped_key, info, &empty, &empty),
+        OpModeR::AuthPsk(pk, bundle) => {
+            receiver_side::<A>(3, sk_recip, Some(*pk), encapped_key, info, &bundle.psk, &bundle.psk_id)
+        }
+    }
+}

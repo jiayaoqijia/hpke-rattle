@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "hpke",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "//aes_core",
+        "//aes_ctr",
+        "//aes_gcm",
+        "//chacha20poly1305",
+        "//hkdf_sha2",
+        "//hmac_sha2",
+        "//rand_core",
+        "//sha256",
+        "//x25519_dalek",
+    ],
+)

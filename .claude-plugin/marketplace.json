@@ -1,0 +1,15 @@
+{
+  "name": "hpke-rattle",
+  "owner": {
+    "name": "jiayaoqijia",
+    "url": "https://github.com/jiayaoqijia"
+  },
+  "description": "Use hpke-rattle, Hybrid Public Key Encryption (RFC 9180) with proofs, for Rattle.",
+  "plugins": [
+    {
+      "name": "hpke-rattle",
+      "source": "./",
+      "description": "Use hpke-rattle, Hybrid Public Key Encryption (RFC 9180) with proofs, for Rattle."
+    }
+  ]
+}

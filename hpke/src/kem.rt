@@ -1,0 +1,278 @@
+// Copyright 2026 The hpke-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! DHKEM(X25519, HKDF-SHA256) of sections 4.1 and 7.1 of the RFC: its keys, DeriveKeyPair, Encap and Decap.
+
+use std::marker::Model;
+
+use rand_core::CryptoRng;
+use x25519_dalek::{SharedSecret, StaticSecret};
+
+use core::slice::{chunk_at_mut, copy_chunk_at};
+
+use crate::HpkeError;
+use crate::kdf::{append, labeled_expand, labeled_extract};
+
+
+/// The KEM DHKEM(X25519, HKDF-SHA256), with the id 0x0020.
+pub struct X25519HkdfSha256;
+
+/// The suite_id of the KEM: "KEM" and the id in two bytes.
+pub(crate) const KEM_SUITE: [u8; 5] = [75, 69, 77, 0, 32];
+
+/// The base point of X25519: the u-coordinate 9.
+const BASEPOINT: [u8; 32] =
+    [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// A public key: 32 bytes, kept as they are.
+#[derive(Clone, Copy)]
+pub struct PublicKey {
+    bytes: [u8; 32],
+}
+
+impl Model for PublicKey {
+    ghost Value = { List ℕ };
+    ghost PublicKey = { λ bytes. bytes };
+}
+
+/// A private key: 32 bytes, clamped as section 7.1.2 asks.
+#[derive(Clone, Copy)]
+pub struct PrivateKey {
+    bytes: [u8; 32],
+}
+
+impl Model for PrivateKey {
+    ghost Value = { List ℕ };
+    ghost PrivateKey = { λ bytes. bytes };
+}
+
+/// The encapsulated key that the sender sends: its ephemeral public key.
+#[derive(Clone, Copy)]
+pub struct EncappedKey {
+    bytes: [u8; 32],
+}
+
+impl Model for EncappedKey {
+    ghost Value = { List ℕ };
+    ghost EncappedKey = { λ bytes. bytes };
+}
+
+/// The 32 bytes of a key, or an error that names the lengths.
+fn key_bytes(encoded: &[u8]) -> Result<[u8; 32], HpkeError>
+    ensures fits { length encoded.now ≡ 32 → result ≡ Ok encoded.now }
+    ensures wrong { length encoded.now ≢ 32 → result ≡ Err (types.IncorrectInputLength 32 (length encoded.now)) }
+{
+    if encoded.len() != 32 {
+        return Err(HpkeError::IncorrectInputLength(32, encoded.len()));
+    }
+    Ok(copy_chunk_at::<u8, 32>(encoded, 0))
+}
+
+impl PublicKey {
+    /// SerializePublicKey: the bytes.
+    pub fn to_bytes(&self) -> [u8; 32]
+        ensures { result ≡ self.now }
+    {
+        self.bytes
+    }
+
+    /// DeserializePublicKey: any 32 bytes.
+    pub fn from_bytes(encoded: &[u8]) -> Result<PublicKey, HpkeError>
+        ensures fits { length encoded.now ≡ 32 → result ≡ Ok encoded.now }
+        ensures wrong {
+            length encoded.now ≢ 32 → result ≡ Err (types.IncorrectInputLength 32 (length encoded.now))
+        }
+    {
+        match key_bytes(encoded) {
+            Ok(bytes) => Ok(PublicKey { bytes }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The 32 bytes clamped: section 5 of RFC 7748.
+fn clamp(bytes: [u8; 32]) -> [u8; 32]
+    ensures { result ≡ specs.clamped bytes }
+{
+    let mut k = bytes;
+    k[0] = k[0] & 248;
+    k[31] = k[31] & 127;
+    k[31] = k[31] | 64;
+    k
+}
+
+impl PrivateKey {
+    /// SerializePrivateKey: the bytes, which are clamped.
+    pub fn to_bytes(&self) -> [u8; 32]
+        ensures { result ≡ self.now }
+    {
+        self.bytes
+    }
+
+    /// DeserializePrivateKey: 32 bytes, clamped.
+    pub fn from_bytes(encoded: &[u8]) -> Result<PrivateKey, HpkeError>
+        ensures fits { length encoded.now ≡ 32 → result ≡ Ok (specs.clamped encoded.now) }
+        ensures key { (sk : List ℕ) → result ≡ Ok sk → specs.Key sk }
+        ensures wrong {
+            length encoded.now ≢ 32 → result ≡ Err (types.IncorrectInputLength 32 (length encoded.now))
+        }
+    {
+        match key_bytes(encoded) {
+            Ok(bytes) => Ok(PrivateKey { bytes: clamp(bytes) }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl EncappedKey {
+    /// The bytes.
+    pub fn to_bytes(&self) -> [u8; 32]
+        ensures { result ≡ self.now }
+    {
+        self.bytes
+    }
+
+    /// Any 32 bytes.
+    pub fn from_bytes(encoded: &[u8]) -> Result<EncappedKey, HpkeError>
+        ensures fits { length encoded.now ≡ 32 → result ≡ Ok encoded.now }
+        ensures wrong {
+            length encoded.now ≢ 32 → result ≡ Err (types.IncorrectInputLength 32 (length encoded.now))
+        }
+    {
+        match key_bytes(encoded) {
+            Ok(bytes) => Ok(EncappedKey { bytes }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The public key of a private key.
+pub(crate) fn public_of(sk: &[u8; 32]) -> [u8; 32]
+    ensures { result ≡ specs.public_key sk.now }
+{
+    x25519_dalek::x25519(*sk, BASEPOINT)
+}
+
+/// DH(sk, pk), and whether it is all zeros.
+pub(crate) fn dh(sk: &[u8; 32], pk: &[u8; 32]) -> ([u8; 32], bool)
+    ensures value { result.0 ≡ specs.x25519 sk.now pk.now }
+    ensures zero { result.1 ≡ specs.all_zero (specs.x25519 sk.now pk.now) }
+{
+    let shared: SharedSecret = StaticSecret::from(*sk).diffie_hellman(&x25519_dalek::PublicKey::from(*pk));
+    (shared.to_bytes(), !shared.was_contributory())
+}
+
+/// DeriveKeyPair's private key.
+pub(crate) fn derive_sk(ikm: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.derive_sk ikm.now }
+{
+    let empty: [u8; 0] = [];
+    let prk = labeled_extract(&empty, &KEM_SUITE, b"dkp_prk", ikm);
+    let mut sk = [0; 32];
+    let _ = labeled_expand(&prk, &KEM_SUITE, b"sk", &empty, &mut sk);
+    clamp(sk)
+}
+
+/// ExtractAndExpand(dh, kem_context) of section 4.1.
+pub(crate) fn extract_and_expand(dh: &[u8], kem_context: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.extract_and_expand dh.now kem_context.now }
+{
+    let empty: [u8; 0] = [];
+    let prk = labeled_extract(&empty, &KEM_SUITE, b"eae_prk", dh);
+    let mut shared = [0; 32];
+    let _ = labeled_expand(&prk, &KEM_SUITE, b"shared_secret", kem_context, &mut shared);
+    shared
+}
+
+/// Encap and AuthEncap with this ephemeral private key: the shared secret and enc.
+pub(crate) fn encap(pk_r: &PublicKey, sender: Option<(PrivateKey, PublicKey)>, sk_e: &[u8; 32])
+    -> Result<([u8; 32], EncappedKey), HpkeError>
+    ensures { result ≡ specs.encap pk_r.now sender sk_e.now }
+{
+    let enc = public_of(sk_e);
+    let (dh_e, zero_e) = dh(sk_e, &pk_r.bytes);
+    let mut context = Vec::new();
+    append(&mut context, &enc);
+    append(&mut context, &pk_r.bytes);
+    match sender {
+        None => {
+            if zero_e {
+                return Err(HpkeError::EncapError);
+            }
+            Ok((extract_and_expand(&dh_e, &context), EncappedKey { bytes: enc }))
+        }
+        Some((sk_s, pk_s)) => {
+            let (dh_s, zero_s) = dh(&sk_s.bytes, &pk_r.bytes);
+            if zero_e | zero_s {
+                return Err(HpkeError::EncapError);
+            }
+            append(&mut context, &pk_s.bytes);
+            let mut both = Vec::new();
+            append(&mut both, &dh_e);
+            append(&mut both, &dh_s);
+            Ok((extract_and_expand(&both, &context), EncappedKey { bytes: enc }))
+        }
+    }
+}
+
+/// Decap and AuthDecap: the shared secret.
+pub(crate) fn decap(sk_r: &PrivateKey, sender: Option<PublicKey>, enc: &EncappedKey) -> Result<[u8; 32], HpkeError>
+    ensures { result ≡ specs.decap sk_r.now sender enc.now }
+{
+    let pk_r = public_of(&sk_r.bytes);
+    let (dh_e, zero_e) = dh(&sk_r.bytes, &enc.bytes);
+    let mut context = Vec::new();
+    append(&mut context, &enc.bytes);
+    append(&mut context, &pk_r);
+    match sender {
+        None => {
+            if zero_e {
+                return Err(HpkeError::DecapError);
+            }
+            Ok(extract_and_expand(&dh_e, &context))
+        }
+        Some(pk_s) => {
+            let (dh_s, zero_s) = dh(&sk_r.bytes, &pk_s.bytes);
+            if zero_e | zero_s {
+                return Err(HpkeError::DecapError);
+            }
+            append(&mut context, &pk_s.bytes);
+            let mut both = Vec::new();
+            append(&mut both, &dh_e);
+            append(&mut both, &dh_s);
+            Ok(extract_and_expand(&both, &context))
+        }
+    }
+}
+
+impl X25519HkdfSha256 {
+    /// DeriveKeyPair(ikm) of section 7.1.3.
+    pub fn derive_keypair(ikm: &[u8]) -> (PrivateKey, PublicKey)
+        ensures private { result.0 ≡ specs.derive_sk ikm.now }
+        ensures public { result.1 ≡ specs.public_key (specs.derive_sk ikm.now) }
+        ensures key { specs.Key (specs.derive_sk ikm.now) }
+    {
+        let sk = derive_sk(ikm);
+        (PrivateKey { bytes: sk }, PublicKey { bytes: public_of(&sk) })
+    }
+
+    /// A key pair from 32 bytes of the generator, as in the crate: DeriveKeyPair of them.
+    pub fn gen_keypair_with_rng<R: CryptoRng>(csprng: &mut R) -> (PrivateKey, PublicKey)
+        ensures {
+            (ikm : List ℕ) × (length ikm ≡ 32) × R-TryRng.gives_bytes csprng.old ikm csprng.new
+              × (result.0 ≡ specs.derive_sk ikm) × (result.1 ≡ specs.public_key (specs.derive_sk ikm))
+              × specs.Key (specs.derive_sk ikm)
+        }
+    {
+        let mut ikm = [0; 32];
+        csprng.fill_bytes(&mut ikm);
+        X25519HkdfSha256::derive_keypair(&ikm)
+    }
+
+    /// The public key of a private key.
+    pub fn sk_to_pk(sk: &PrivateKey) -> PublicKey
+        ensures { result ≡ specs.public_key sk.now }
+    {
+        PublicKey { bytes: public_of(&sk.bytes) }
+    }
+}

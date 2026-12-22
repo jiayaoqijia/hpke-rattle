@@ -1,0 +1,332 @@
+// Copyright 2026 The hpke-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The AEADs, and the contexts of section 5.2 and 5.3 of the RFC: sealing, opening and the secret export.
+
+use std::marker::{Model, PhantomData};
+
+use core::slice::{chunk_at_mut, copy_chunk_at};
+
+use aes_ctr::add;
+use aes_gcm::{Aes128Gcm, Aes256Gcm};
+use chacha20poly1305::ChaCha20Poly1305 as ChaChaCipher;
+
+use crate::HpkeError;
+use crate::kdf::labeled_expand;
+
+/// An AEAD of HPKE. Its id says which.
+pub trait Aead: Drop {
+    /// The id of the AEAD
+    ghost ID: { ℕ };
+
+    /// It is one of the three here.
+    ghost supported: { specs.Supported ID };
+
+    /// The id.
+    fn aead_id() -> u16
+        ensures { result ≡ ID };
+}
+
+/// AES-128-GCM, with the id 0x0001.
+#[derive(Drop)]
+pub struct AesGcm128;
+
+/// AES-256-GCM, with the id 0x0002.
+#[derive(Drop)]
+pub struct AesGcm256;
+
+/// ChaCha20Poly1305, with the id 0x0003.
+#[derive(Drop)]
+pub struct ChaCha20Poly1305;
+
+impl Aead for AesGcm128 {
+    ghost ID = { 1 };
+    ghost supported = { inl refl };
+
+    fn aead_id() -> u16 {
+        1
+    }
+}
+
+impl Aead for AesGcm256 {
+    ghost ID = { 2 };
+    ghost supported = { inr (inl refl) };
+
+    fn aead_id() -> u16 {
+        2
+    }
+}
+
+impl Aead for ChaCha20Poly1305 {
+    ghost ID = { 3 };
+    ghost supported = { inr (inr refl) };
+
+    fn aead_id() -> u16 {
+        3
+    }
+}
+
+/// The cipher with its key. A contract sees the AEAD's id and the key.
+#[derive(Clone, Copy)]
+pub(crate) enum Cipher {
+    Aes128(Aes128Gcm),
+    Aes256(Aes256Gcm),
+    ChaCha(ChaChaCipher),
+}
+
+impl Model for Cipher {
+    ghost Value = { ℕ × List ℕ };
+    ghost Aes128 = { λ cipher. (1, cipher) };
+    ghost Aes256 = { λ cipher. (2, cipher) };
+    ghost ChaCha = { λ cipher. (3, cipher) };
+}
+
+impl Cipher {
+    /// The cipher of the AEAD `aead` with this key, whose length is its Nk.
+    pub(crate) fn new(aead: u16, key: &[u8]) -> Cipher
+        requires supported { specs.Supported aead }
+        requires size { length key.now ≡ specs.key_size aead }
+        ensures { result ≡ (aead, key.now) }
+        ensures ready { eqb aead 3 ≡ false → specs.Blocks key.now }
+    {
+        if aead == 1 {
+            Cipher::Aes128(Aes128Gcm::new(&copy_chunk_at::<u8, 16>(key, 0)))
+        } else if aead == 2 {
+            Cipher::Aes256(Aes256Gcm::new(&copy_chunk_at::<u8, 32>(key, 0)))
+        } else {
+            Cipher::ChaCha(ChaChaCipher::new(&copy_chunk_at::<u8, 32>(key, 0)))
+        }
+    }
+
+    /// The id of the AEAD.
+    pub(crate) fn id(&self) -> u16
+        ensures { result ≡ self.now.0 }
+    {
+        match self {
+            Cipher::Aes128(_) => 1,
+            Cipher::Aes256(_) => 2,
+            Cipher::ChaCha(_) => 3,
+        }
+    }
+
+    /// Seal(key, nonce, aad, pt) of the AEAD, or `None` if the text or the additional data is too long for it.
+    pub(crate) fn seal(&self, nonce: &[u8; 12], aad: &[u8], pt: &[u8]) -> Option<Vec<u8>>
+        ensures sealed {
+            specs.aead_fits self.now.0 pt.now aad.now ≡ true
+            → result ≡ Some (specs.aead_seal self.now.0 self.now.1 nonce.now aad.now pt.now)
+        }
+        ensures refused { specs.aead_fits self.now.0 pt.now aad.now ≡ false → result ≡ None }
+    {
+        match self {
+            Cipher::Aes128(c) => c.encrypt_payload(nonce, pt, aad).ok(),
+            Cipher::Aes256(c) => c.encrypt_payload(nonce, pt, aad).ok(),
+            Cipher::ChaCha(c) => c.encrypt_payload(nonce, pt, aad).ok(),
+        }
+    }
+
+    /// Open(key, nonce, aad, ct) of the AEAD.
+    pub(crate) fn open(&self, nonce: &[u8; 12], aad: &[u8], ct: &[u8]) -> Option<Vec<u8>>
+        ensures { result ≡ specs.aead_open self.now.0 self.now.1 nonce.now aad.now ct.now }
+    {
+        match self {
+            Cipher::Aes128(c) => c.decrypt_payload(nonce, ct, aad).ok(),
+            Cipher::Aes256(c) => c.decrypt_payload(nonce, ct, aad).ok(),
+            Cipher::ChaCha(c) => c.decrypt_payload(nonce, ct, aad).ok(),
+        }
+    }
+}
+
+/// ComputeNonce(seq): the base nonce xor I2OSP(seq, 12).
+pub(crate) fn mix_nonce(base: &[u8; 12], seq: u64) -> [u8; 12]
+    ensures { result ≡ specs.nonce base.now seq }
+{
+    let mut seq_bytes = [0; 12];
+    *chunk_at_mut::<u8, 8>(&mut seq_bytes, 4) = seq.to_be_bytes();
+    let mut nonce = *base;
+    add(&mut nonce, &seq_bytes);
+    nonce
+}
+
+/// The state of a context, as `specs.Ctx` describes it.
+#[derive(Clone, Copy)]
+pub(crate) struct Context {
+    cipher: Cipher,
+    base_nonce: [u8; 12],
+    exporter_secret: [u8; 32],
+    seq: u64,
+    overflowed: bool,
+}
+
+impl Model for Context {
+    ghost Value = { specs.Ctx };
+    ghost Context = {
+        λ cipher base_nonce exporter_secret seq overflowed. record {
+          aead = cipher.0; key = cipher.1; base_nonce = base_nonce; exporter = exporter_secret; seq = seq;
+          overflowed = overflowed;
+        }
+    };
+}
+
+impl Context {
+    /// A new context, with the sequence number 0.
+    pub(crate) fn new(aead: u16, key: &[u8], base_nonce: [u8; 12], exporter_secret: [u8; 32]) -> Context
+        requires supported { specs.Supported aead }
+        requires size { length key.now ≡ specs.key_size aead }
+        ensures {
+            result ≡ record {
+              aead = aead; key = key.now; base_nonce = base_nonce; exporter = exporter_secret; seq = 0;
+              overflowed = false;
+            }
+        }
+        ensures ready { specs.Ready result }
+    {
+        Context { cipher: Cipher::new(aead, key), base_nonce, exporter_secret, seq: 0, overflowed: false }
+    }
+
+    /// IncrementSeq.
+    fn advance(&mut self)
+        ensures { self.new ≡ specs.next self.old }
+    {
+        if self.seq == u64::MAX {
+            self.overflowed = true;
+        } else {
+            self.seq += 1;
+        }
+    }
+
+    /// Seal(aad, pt).
+    pub(crate) fn seal(&mut self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, HpkeError>
+        ensures value { result ≡ (specs.ctx_seal self.old aad.now plaintext.now).0 }
+        ensures next { self.new ≡ (specs.ctx_seal self.old aad.now plaintext.now).1 }
+    {
+        if self.overflowed {
+            return Err(HpkeError::MessageLimitReached);
+        }
+        let nonce = mix_nonce(&self.base_nonce, self.seq);
+        match self.cipher.seal(&nonce, aad, plaintext) {
+            Some(ct) => {
+                self.advance();
+                Ok(ct)
+            }
+            None => Err(HpkeError::SealError),
+        }
+    }
+
+    /// Open(aad, ct).
+    pub(crate) fn open(&mut self, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, HpkeError>
+        ensures value { result ≡ (specs.ctx_open self.old aad.now ciphertext.now).0 }
+        ensures next { self.new ≡ (specs.ctx_open self.old aad.now ciphertext.now).1 }
+    {
+        if ciphertext.len() < 16 {
+            return Err(HpkeError::OpenError);
+        }
+        if self.overflowed {
+            return Err(HpkeError::MessageLimitReached);
+        }
+        let nonce = mix_nonce(&self.base_nonce, self.seq);
+        match self.cipher.open(&nonce, aad, ciphertext) {
+            Some(pt) => {
+                self.advance();
+                Ok(pt)
+            }
+            None => Err(HpkeError::OpenError),
+        }
+    }
+
+    /// Export(exporter_context, L) into `out`, whose length is L.
+    pub(crate) fn export(&self, exporter_ctx: &[u8], out: &mut [u8]) -> Result<(), HpkeError>
+        ensures done {
+            length out.old ≤ 255 * 32
+            → (result ≡ Ok tt) × (out.new ≡ specs.export self.now exporter_ctx.now (length out.old))
+        }
+        ensures too_long { 255 * 32 < length out.old → (result ≡ Err types.KdfOutputTooLong) × (out.new ≡ out.old) }
+    {
+        let mut suite = [72, 80, 75, 69, 0, 32, 0, 1, 0, 0];
+        *chunk_at_mut::<u8, 2>(&mut suite, 8) = self.cipher.id().to_be_bytes();
+        labeled_expand(&self.exporter_secret, &suite, b"sec", exporter_ctx, out)
+    }
+}
+
+/// The sender's context, for the AEAD `A`.
+#[derive(Drop)]
+pub struct AeadCtxS<A: Aead> {
+    ctx: Context,
+    aead: PhantomData<A>,
+}
+
+impl<A: Aead> Model for AeadCtxS<A> {
+    ghost Value = { specs.Ctx };
+    ghost AeadCtxS = { λ ctx aead. ctx };
+}
+
+impl<A: Aead> AeadCtxS<A> {
+    pub(crate) fn from_context(ctx: Context) -> AeadCtxS<A>
+        ensures { result ≡ ctx }
+    {
+        AeadCtxS { ctx, aead: PhantomData }
+    }
+
+    /// Seals `plaintext` with the additional data `aad`: the ciphertext and then the tag, as section 5.2 says. Then
+    /// the sequence number goes up. On an error the context stays as it was.
+    pub fn seal(&mut self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, HpkeError>
+        ensures value { result ≡ (specs.ctx_seal self.old aad.now plaintext.now).0 }
+        ensures next { self.new ≡ (specs.ctx_seal self.old aad.now plaintext.now).1 }
+    {
+        self.ctx.seal(plaintext, aad)
+    }
+
+    /// Fills `out_buf` with the secret of section 5.3 for `exporter_ctx`.
+    pub fn export(&self, exporter_ctx: &[u8], out_buf: &mut [u8]) -> Result<(), HpkeError>
+        ensures done {
+            length out_buf.old ≤ 255 * 32
+            → (result ≡ Ok tt) × (out_buf.new ≡ specs.export self.now exporter_ctx.now (length out_buf.old))
+        }
+        ensures too_long {
+            255 * 32 < length out_buf.old → (result ≡ Err types.KdfOutputTooLong) × (out_buf.new ≡ out_buf.old)
+        }
+    {
+        self.ctx.export(exporter_ctx, out_buf)
+    }
+}
+
+/// The receiver's context, for the AEAD `A`.
+#[derive(Drop)]
+pub struct AeadCtxR<A: Aead> {
+    ctx: Context,
+    aead: PhantomData<A>,
+}
+
+impl<A: Aead> Model for AeadCtxR<A> {
+    ghost Value = { specs.Ctx };
+    ghost AeadCtxR = { λ ctx aead. ctx };
+}
+
+impl<A: Aead> AeadCtxR<A> {
+    pub(crate) fn from_context(ctx: Context) -> AeadCtxR<A>
+        ensures { result ≡ ctx }
+    {
+        AeadCtxR { ctx, aead: PhantomData }
+    }
+
+    /// Opens `ciphertext` with the additional data `aad`. Then the sequence number goes up. On an error the context
+    /// stays as it was.
+    pub fn open(&mut self, ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, HpkeError>
+        ensures value { result ≡ (specs.ctx_open self.old aad.now ciphertext.now).0 }
+        ensures next { self.new ≡ (specs.ctx_open self.old aad.now ciphertext.now).1 }
+    {
+        self.ctx.open(ciphertext, aad)
+    }
+
+    /// Fills `out_buf` with the secret of section 5.3 for `exporter_ctx`.
+    pub fn export(&self, exporter_ctx: &[u8], out_buf: &mut [u8]) -> Result<(), HpkeError>
+        ensures done {
+            length out_buf.old ≤ 255 * 32
+            → (result ≡ Ok tt) × (out_buf.new ≡ specs.export self.now exporter_ctx.now (length out_buf.old))
+        }
+        ensures too_long {
+            255 * 32 < length out_buf.old → (result ≡ Err types.KdfOutputTooLong) × (out_buf.new ≡ out_buf.old)
+        }
+    {
+        self.ctx.export(exporter_ctx, out_buf)
+    }
+}

@@ -1,0 +1,52 @@
+// Copyright 2026 The hpke-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! HKDF-SHA256 and the labeled functions of section 4 of the RFC.
+
+use hkdf_sha2::{HKDF_SHA256_Expand, HKDF_SHA256_Extract};
+
+use crate::HpkeError;
+
+/// The KDF HKDF-SHA256, with the id 0x0001. It is the only KDF here, so the functions don't take it as a type.
+pub struct HkdfSha256;
+
+/// Appends `part` to `buffer`.
+pub(crate) fn append(buffer: &mut Vec<u8>, part: &[u8])
+    ensures { buffer.new ≡ buffer.old ++ part.now }
+{
+    buffer.extend_from_slice(part);
+}
+
+/// LabeledExtract(salt, label, ikm) with this `suite_id`.
+pub(crate) fn labeled_extract(salt: &[u8], suite: &[u8], label: &[u8], ikm: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.labeled_extract suite.now salt.now label.now ikm.now }
+{
+    let mut input = Vec::new();
+    append(&mut input, b"HPKE-v1");
+    append(&mut input, suite);
+    append(&mut input, label);
+    append(&mut input, ikm);
+    HKDF_SHA256_Extract(salt, &input)
+}
+
+/// LabeledExpand(prk, label, info, L) into `out`, whose length is L. More than 255 blocks of 32 bytes are refused,
+/// as in the crate, and then `out` stays as it was.
+pub(crate) fn labeled_expand(prk: &[u8], suite: &[u8], label: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), HpkeError>
+    ensures done {
+        length out.old ≤ 255 * 32
+        → (result ≡ Ok tt) × (out.new ≡ specs.labeled_expand suite.now prk.now label.now info.now (length out.old))
+    }
+    ensures too_long { 255 * 32 < length out.old → (result ≡ Err types.KdfOutputTooLong) × (out.new ≡ out.old) }
+{
+    if out.len() > 255 * 32 {
+        return Err(HpkeError::KdfOutputTooLong);
+    }
+    let mut input = Vec::new();
+    append(&mut input, &(out.len() as u16).to_be_bytes());
+    append(&mut input, b"HPKE-v1");
+    append(&mut input, suite);
+    append(&mut input, label);
+    append(&mut input, info);
+    let _ = HKDF_SHA256_Expand(prk, &input, out);
+    Ok(())
+}

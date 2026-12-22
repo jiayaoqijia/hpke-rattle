@@ -1,0 +1,49 @@
+// Copyright 2026 The hpke-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! HPKE, the hybrid public key encryption of RFC 9180, with the interface of the Rust crate `hpke` 0.15, for
+//! DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and the AEADs AES-128-GCM, AES-256-GCM and ChaCha20Poly1305.
+//!
+//! A contract sees each key as its bytes and each context as a `specs.Ctx`, and says what each function gives in
+//! the words of the RFC (`specs/Lib.antt`). `specs.Lemmas` proves that a receiver gets the sender's context, so that
+//! `open` gives back what `seal` took.
+//!
+//! No branch, early end or memory address depends on a secret value in this source, with the exceptions that the
+//! crate has too: a refused Diffie-Hellman result and a refused tag end the call. Nothing is wiped from memory.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod aead;
+pub mod kdf;
+pub mod kem;
+mod op_mode;
+mod setup;
+mod single_shot;
+
+pub use op_mode::{OpModeR, OpModeS, PskBundle};
+pub use setup::{setup_receiver, setup_sender_with_rng};
+pub use single_shot::{single_shot_open, single_shot_seal_with_rng};
+
+/// What can go wrong, as in the crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HpkeError {
+    /// The context has sealed or opened 2^64 messages.
+    MessageLimitReached,
+    /// The ciphertext isn't one that the context sealed.
+    OpenError,
+    /// The plaintext or the additional data is too long for the AEAD.
+    SealError,
+    /// More bytes were asked of the KDF than it can give.
+    KdfOutputTooLong,
+    /// An input value is invalid. Not given here, as in the crate with these suites.
+    ValidationError,
+    /// The Diffie-Hellman result of the sender is all zeros.
+    EncapError,
+    /// The Diffie-Hellman result of the receiver is all zeros.
+    DecapError,
+    /// The bytes of a key have the wrong length: the expected one, then the one given.
+    IncorrectInputLength(usize, usize),
+    /// Only one of the PSK and its id is empty.
+    InvalidPskBundle,
+}

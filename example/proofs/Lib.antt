@@ -1,0 +1,89 @@
+-- Copyright 2026 The hpke-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself
+from Rattle.core.specs.Traits.Cmp use list_eq
+from std.Path use subst
+from Rattle.example.crate.needs use round_trip-returns-goal
+from Rattle.hpke.specs use Ctx, Key, ctx_open, ctx_seal, derive_sk, public_key, setup_r, setup_s
+from Rattle.hpke.specs.Lemmas use sender-receiver
+from Rattle.hpke.specs use Matching, ModeR, ModeS, Ready
+from Rattle.hpke.types use HpkeError
+from Rattle.hpke.contracts use op_mode-OpModeR-make-Base, op_mode-OpModeS-make-Base
+from RattleGenerated.Prelude use Bool
+from RattleGenerated.Prelude use Err, Ok, Result, false, true, ⊤
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto)
+
+-- The sender's setup, with the public key that `derive_keypair` gave.
+swap : {ms : ModeS} {x : List ℕ × Ctx} {r : Result (List ℕ × Ctx) HpkeError} (pk pk' info ikm : List ℕ) → pk' ≡ pk
+    → r ≡ setup_s 3 ms pk' info ikm → r ≡ Ok x → setup_s 3 ms pk info ikm ≡ Ok x
+swap pk pk' info ikm same h is = ap (λ k. setup_s 3 _ k info ikm) (sym same) ∙ sym h ∙ is
+
+-- `sender-receiver`, with the receiver's result as the code has it.
+both : {ms : ModeS} {mr : ModeR} {r2 : Result Ctx HpkeError} (sk_r info ikm enc : List ℕ) (ctx : Ctx) → Key sk_r
+    → Key (derive_sk ikm) → setup_s 3 ms (public_key sk_r) info ikm ≡ Ok (enc, ctx)
+    → r2 ≡ setup_r 3 mr sk_r enc info → Matching ms mr → Ready ctx → (aad pt ct : List ℕ)
+    → (ctx_seal ctx aad pt).0 ≡ Ok ct → (r2 ≡ Ok ctx) × ((ctx_open ctx aad ct).0 ≡ Ok pt)
+both {ms} {mr} sk_r info ikm enc ctx kr ke made g m ready aad pt ct sealed =
+    let it = sender-receiver 3 ms mr sk_r info ikm kr ke m enc ctx made ready aad pt ct sealed in
+    (g ∙ it.0, it.1)
+
+-- `==` on the bytes that came back.
+same : {eq : ℕ → ℕ → Bool} (b : Bool) (xs pt : List ℕ) → b ≡ list_eq eq xs pt → xs ≡ pt → ((x : ℕ) → eq x x ≡ true)
+    → b ≡ true
+same {eq} b xs pt is back each = is ∙ ap (λ ys. list_eq eq ys pt) back ∙ list_eq_itself eq pt each
+
+pub round_trip-returns {𝓁} : round_trip-returns-goal {𝓁}
+round_trip-returns known =
+    let keys = known.derive_keypair-bob_secret.ensures in
+    let sent = known.setup_sender_with_rng-sent.ensures.value in
+    let sk_r = known.derive_keypair-bob_secret.result.0 in
+    let skIs : sk_r ≡ derive_sk known.args.bob_ikm = keys.private in
+    let pkIs : known.derive_keypair-bob_secret.result.1 ≡ public_key sk_r = keys.public ∙ ap public_key (sym skIs) in
+    let kr = subst Key (sym skIs) keys.key in
+    elim known.match-sent.branch [
+      | inl way ↦ way.value-is
+      | inr way ↦
+        let pair = way.in-Ok.field-0 in
+        let made = swap {ms = op_mode-OpModeS-make-Base {𝓁}} (public_key sk_r) known.derive_keypair-bob_secret.result.1 known.args.info.now sent.0 pkIs sent.3
+          way.in-Ok.is in
+        let ready = known.setup_sender_with_rng-sent.ensures.ready pair.0 pair.1 way.in-Ok.is in
+        let after : known.match-sent.value ≡ way.match-seal.value = way.value-is in
+        elim way.match-seal.branch [
+          | inl w2 ↦ after ∙ w2.value-is
+          | inr w2 ↦
+            let ct = w2.in-Ok-seal.field-0 in
+            let sealed : (ctx_seal pair.1 known.args.aad.now known.args.plaintext.now).0 ≡ Ok ct =
+              sym way.seal.ensures.value ∙ w2.in-Ok-seal.is in
+            let two = both {ms = op_mode-OpModeS-make-Base {𝓁}} {mr = op_mode-OpModeR-make-Base {𝓁}} sk_r known.args.info.now sent.0 pair.0 pair.1 kr sent.4 made w2.setup_receiver-got.ensures.value
+              (refl, refl, refl, tt) ready known.args.aad.now known.args.plaintext.now ct sealed in
+            let got : w2.setup_receiver-got.result ≡ Ok pair.1 = two.0 in
+            elim w2.match-got.branch [
+              | inl w3 ↦ absurd (cc (sym got ∙ w3.in-Err-got.is))
+              | inr w3 ↦
+                let bob : w3.in-Ok-got.field-0 ≡ pair.1 = cc (sym w3.in-Ok-got.is ∙ got) in
+                let opened : w3.«open».result ≡ Ok known.args.plaintext.now =
+                  w3.«open».ensures.value
+                  ∙ ap (λ c. (ctx_open c known.args.aad.now w3.deref.result.now).0) bob
+                  ∙ ap (λ c. (ctx_open pair.1 known.args.aad.now c).0) w3.deref.ensures.value
+                  ∙ two.1 in
+                elim w3.match-open.branch [
+                  | inl w4 ↦
+                    let back : w4.in-Ok-open.field-0 ≡ known.args.plaintext.now = cc (sym w4.in-Ok-open.is ∙ opened) in
+                    after ∙ w2.value-is ∙ w3.value-is ∙ w4.value-is
+                    ∙ same w4.eq.result w4.as_slice.result.now known.args.plaintext.now w4.eq.ensures.value
+                      (w4.as_slice.ensures.value ∙ back) (λ x. grind only (x))
+                  | inr w4 ↦ absurd (cc (sym opened ∙ w4.in-Err-open.is))
+                ]
+            ]
+        ]
+    ]

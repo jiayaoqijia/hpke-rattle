@@ -1,0 +1,163 @@
+-- Copyright 2026 The hpke-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Laws of the spec: the receiver's context is the sender's, and what a context seals, the same context opens.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Option, Result, [], cond, eqb, false, length, ltb, true, ℕ, ⊤, ◌++◌, ◌<◌, ◌≡◌, ◌||◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌
+from Rattle.hpke.specs.Rfc use
+    Ctx, Key, ModeR, ModeS, Ready, after_decap, after_encap, aead_fits, aead_open, aead_seal, ctx_open, ctx_seal,
+    decap, derive_sk, encap, extract_and_expand, key_schedule, nonce, setup_r, setup_s
+from Rattle.x25519_dalek.specs use all_zero, public_key, x25519
+from Rattle.x25519_dalek.specs.Lemmas.Agreement use agreement
+from Rattle.aes_gcm.specs use Blocks, fits, seal as gcm_seal, unseal as gcm_unseal
+from Rattle.aes_gcm.specs.Lemmas use unseal-seal as gcm-unseal-seal
+from Rattle.chacha20poly1305.specs use P_MAX, seal as chacha_seal, unseal as chacha_unseal
+from Rattle.chacha20poly1305.specs.Lemmas use unseal-seal as chacha-unseal-seal
+from Rattle.hpke.types use HpkeError, DecapError, EncapError
+
+-- ---- The two sides agree
+
+-- The sender's key pair in the modes auth and auth_psk, and the public key that the receiver has for it.
+abbrev pub Senders : Option (List ℕ × List ℕ) → Option (List ℕ) → Type 0
+Senders none none = ⊤
+Senders none (some _) = ⊥
+Senders (some _) none = ⊥
+Senders (some s) (some pk) = Key s.0 × (s.1 ≡ public_key s.0) × (pk ≡ s.1)
+
+-- The modes of a sender and of a receiver that belong together.
+abbrev pub Matching : ModeS → ModeR → Type 0
+Matching ms mr = (ms.id ≡ mr.id) × (ms.psk ≡ mr.psk) × (ms.psk_id ≡ mr.psk_id) × Senders ms.sender mr.sender
+
+cond-ok : {A : Type 0} {E : Type 0} (b : Bool) (e : E) (x y : A) → cond b (Err e) (Ok x) ≡ Ok y → (b ≡ false) × (x ≡ y)
+cond-ok true e x y h = absurd (cc h)
+cond-ok false e x y h = (refl, cc h)
+
+-- What the receiver's Decap makes of the sender's enc is the sender's shared secret.
+pub decap-encap : (sk_e sk_r : List ℕ) → Key sk_e → Key sk_r → (s : Option (List ℕ × List ℕ)) (r : Option (List ℕ))
+    → Senders s r → (shared enc : List ℕ) → encap (public_key sk_r) s sk_e ≡ Ok (shared, enc)
+    → (enc ≡ public_key sk_e) × (decap sk_r r enc ≡ Ok shared)
+decap-encap sk_e sk_r ke kr none none _ shared enc h =
+    let pk_e = public_key sk_e in
+    let pk_r = public_key sk_r in
+    let D = x25519 sk_e pk_r in
+    let got = cond-ok (all_zero D) EncapError (extract_and_expand D (pk_e ++ pk_r), pk_e) (shared, enc) h in
+    let encIs : enc ≡ pk_e = sym (ap (λ p. p.1) got.1) in
+    let sharedIs : extract_and_expand D (pk_e ++ pk_r) ≡ shared = ap (λ p. p.0) got.1 in
+    let agr : x25519 sk_r pk_e ≡ D = agreement sk_r sk_e kr.0 kr.1 ke.0 ke.1 in
+    let after : List ℕ → Result (List ℕ) HpkeError =
+      λ d. cond (all_zero d) (Err DecapError) (Ok (extract_and_expand d (pk_e ++ pk_r))) in
+    let zero : Bool → Result (List ℕ) HpkeError =
+      λ b. cond b (Err DecapError) (Ok (extract_and_expand D (pk_e ++ pk_r))) in
+    (encIs, ap (decap sk_r none) encIs ∙ ap after agr ∙ ap zero got.0 ∙ ap Ok sharedIs)
+decap-encap sk_e sk_r ke kr none (some _) bad shared enc h = absurd bad
+decap-encap sk_e sk_r ke kr (some _) none bad shared enc h = absurd bad
+decap-encap sk_e sk_r ke kr (some s) (some pk) senders shared enc h =
+    let pk_e = public_key sk_e in
+    let pk_r = public_key sk_r in
+    let D1 = x25519 sk_e pk_r in
+    let D2 = x25519 s.0 pk_r in
+    let got = cond-ok (all_zero D1 || all_zero D2) EncapError
+      (extract_and_expand (D1 ++ D2) (pk_e ++ pk_r ++ s.1), pk_e) (shared, enc) h in
+    let encIs : enc ≡ pk_e = sym (ap (λ p. p.1) got.1) in
+    let sharedIs : extract_and_expand (D1 ++ D2) (pk_e ++ pk_r ++ s.1) ≡ shared = ap (λ p. p.0) got.1 in
+    let agr1 : x25519 sk_r pk_e ≡ D1 = agreement sk_r sk_e kr.0 kr.1 ke.0 ke.1 in
+    let agr2 : x25519 sk_r pk ≡ D2 =
+      ap (x25519 sk_r) (senders.2 ∙ senders.1) ∙ agreement sk_r s.0 kr.0 kr.1 senders.0.0 senders.0.1 in
+    let after : List ℕ → List ℕ → Result (List ℕ) HpkeError =
+      λ d1 d2. cond (all_zero d1 || all_zero d2) (Err DecapError) (Ok (extract_and_expand (d1 ++ d2) (pk_e ++ pk_r ++ pk))) in
+    let zero : Bool → Result (List ℕ) HpkeError =
+      λ b. cond b (Err DecapError) (Ok (extract_and_expand (D1 ++ D2) (pk_e ++ pk_r ++ pk))) in
+    let same : List ℕ → Result (List ℕ) HpkeError = λ k. Ok (extract_and_expand (D1 ++ D2) (pk_e ++ pk_r ++ k)) in
+    (encIs,
+     ap (decap sk_r (some pk)) encIs ∙ ap₂ after agr1 agr2 ∙ ap zero got.0 ∙ ap same senders.2 ∙ ap Ok sharedIs)
+
+-- The receiver's setup gives the sender's context, if its private key belongs to the public key that the sender used,
+-- and the modes belong together.
+pub receiver-agrees : (aead : ℕ) (ms : ModeS) (mr : ModeR) (sk_r info ikm : List ℕ) → Key sk_r → Key (derive_sk ikm)
+    → Matching ms mr → (enc : List ℕ) (ctx : Ctx) → setup_s aead ms (public_key sk_r) info ikm ≡ Ok (enc, ctx)
+    → setup_r aead mr sk_r enc info ≡ Ok ctx
+receiver-agrees aead ms mr sk_r info ikm kr ke m enc ctx h =
+    go (encap (public_key sk_r) ms.sender (derive_sk ikm)) refl
+  where
+    go : (r : Result (List ℕ × List ℕ) HpkeError) → encap (public_key sk_r) ms.sender (derive_sk ikm) ≡ r
+        → setup_r aead mr sk_r enc info ≡ Ok ctx
+    go (Ok it) is =
+      let h2 : Ok (it.1, key_schedule aead ms.id it.0 info ms.psk ms.psk_id) ≡ Ok (enc, ctx) =
+        ap (after_encap aead ms info) (sym is) ∙ h in
+      let made : List ℕ × Ctx = (it.1, key_schedule aead ms.id it.0 info ms.psk ms.psk_id) in
+      let given : List ℕ × Ctx = (enc, ctx) in
+      let pair : made ≡ given = cc h2 in
+      let kem = decap-encap (derive_sk ikm) sk_r ke kr ms.sender mr.sender m.3 it.0 it.1 is in
+      let encIs : it.1 ≡ enc = ap (λ p. p.0) pair in
+      let schedule : List ℕ → ℕ → List ℕ → List ℕ → Ctx = λ s id psk psk_id. key_schedule aead id s info psk psk_id in
+      let modes : schedule it.0 mr.id mr.psk mr.psk_id ≡ schedule it.0 ms.id ms.psk ms.psk_id =
+        sym (ap (λ x. schedule it.0 x ms.psk ms.psk_id) m.0 ∙ ap (λ x. schedule it.0 mr.id x ms.psk_id) m.1
+          ∙ ap (λ x. schedule it.0 mr.id mr.psk x) m.2) in
+      ap (λ e. after_decap aead mr info (decap sk_r mr.sender e)) (sym encIs)
+      ∙ ap (after_decap aead mr info) kem.1 ∙ ap Ok (modes ∙ ap (λ p. p.1) pair)
+    go (Err e) is = absurd (cc (ap (after_encap aead ms info) (sym is) ∙ h))
+
+-- ---- What is sealed opens
+
+cond-both : {A : Type 0} (b : Bool) (x y : Option A) → x ≡ none → y ≡ none → cond b x y ≡ none
+cond-both true x y p q = p
+cond-both false x y p q = q
+
+cond-first : {A : Type 0} (b : Bool) (x : Option A) → b ≡ true → cond b none x ≡ none
+cond-first b x is = ap (λ c. cond c none x) is
+
+-- A ciphertext shorter than a tag doesn't open.
+pub aead-short : (aead : ℕ) (key n aad ct : List ℕ) → ltb (length ct) 16 ≡ true → aead_open aead key n aad ct ≡ none
+aead-short aead key n aad ct short =
+    cond-both (eqb aead 3) (chacha_unseal key n aad ct) (gcm_unseal key n aad ct)
+      (cond-first (ltb (length ct) 16) _ short) (cond-first (ltb (length ct) 16) _ short)
+
+-- What the AEAD seals, it opens.
+pub aead-open-seal : (aead : ℕ) (key n aad pt : List ℕ) → (eqb aead 3 ≡ false → Blocks key)
+    → aead_fits aead pt aad ≡ true → aead_open aead key n aad (aead_seal aead key n aad pt) ≡ some pt
+aead-open-seal aead key n aad pt ready fit = go (eqb aead 3) refl
+  where
+    go : (b : Bool) → eqb aead 3 ≡ b → aead_open aead key n aad (aead_seal aead key n aad pt) ≡ some pt
+    go true is =
+      let fits_c : ltb (length pt) P_MAX ≡ true =
+        subst (λ b. cond b (ltb (length pt) P_MAX) (fits pt aad) ≡ true) is fit in
+      let opened : chacha_unseal key n aad (chacha_seal key n aad pt) ≡ some pt =
+        chacha-unseal-seal key n aad pt (grind only (fits_c)) in
+      subst (λ b. cond b (chacha_unseal key n aad (cond b (chacha_seal key n aad pt) (gcm_seal key n aad pt)))
+          (gcm_unseal key n aad (cond b (chacha_seal key n aad pt) (gcm_seal key n aad pt))) ≡ some pt)
+        (sym is) opened
+    go false is =
+      let fits_g : fits pt aad ≡ true = subst (λ b. cond b (ltb (length pt) P_MAX) (fits pt aad) ≡ true) is fit in
+      let opened : gcm_unseal key n aad (gcm_seal key n aad pt) ≡ some pt =
+        gcm-unseal-seal key n aad pt (ready is) fits_g in
+      subst (λ b. cond b (chacha_unseal key n aad (cond b (chacha_seal key n aad pt) (gcm_seal key n aad pt)))
+          (gcm_unseal key n aad (cond b (chacha_seal key n aad pt) (gcm_seal key n aad pt))) ≡ some pt)
+        (sym is) opened
+
+-- What a context seals, the same context opens, and then the two contexts are again the same. So a receiver that
+-- `receiver-agrees` gives the sender's context opens each message in turn.
+pub open-seal : (ctx : Ctx) → Ready ctx → (aad pt ct : List ℕ) → (ctx_seal ctx aad pt).0 ≡ Ok ct
+    → ctx_open ctx aad ct ≡ (Ok pt, (ctx_seal ctx aad pt).1)
+open-seal ctx ready aad pt ct h =
+    let N = nonce ctx.base_nonce ctx.seq in
+    let ov : ctx.overflowed ≡ false = grind_qf only (h) in
+    let fit : aead_fits ctx.aead pt aad ≡ true = grind_qf only (h, ov) in
+    let ctIs : aead_seal ctx.aead ctx.key N aad pt ≡ ct = grind_qf only (h, ov, fit) in
+    let opened : aead_open ctx.aead ctx.key N aad ct ≡ some pt =
+      ap (aead_open ctx.aead ctx.key N aad) (sym ctIs) ∙ aead-open-seal ctx.aead ctx.key N aad pt ready fit in
+    let long : ltb (length ct) 16 ≡ false = grind_qf only (aead-short ctx.aead ctx.key N aad ct, opened) in
+    grind_qf only (ov, fit, opened, long)
+
+-- Both together: if the receiver's key belongs to the public key that the sender used, and the modes belong together,
+-- then the receiver gets the sender's context, and opens what the sender sealed with it.
+pub sender-receiver : (aead : ℕ) (ms : ModeS) (mr : ModeR) (sk_r info ikm : List ℕ) → Key sk_r → Key (derive_sk ikm)
+    → Matching ms mr → (enc : List ℕ) (ctx : Ctx) → setup_s aead ms (public_key sk_r) info ikm ≡ Ok (enc, ctx)
+    → Ready ctx → (aad pt ct : List ℕ) → (ctx_seal ctx aad pt).0 ≡ Ok ct
+    → (setup_r aead mr sk_r enc info ≡ Ok ctx) × ((ctx_open ctx aad ct).0 ≡ Ok pt)
+sender-receiver aead ms mr sk_r info ikm kr ke m enc ctx h ready aad pt ct sealed =
+    (receiver-agrees aead ms mr sk_r info ikm kr ke m enc ctx h,
+     ap (λ p. p.0) (open-seal ctx ready aad pt ct sealed))

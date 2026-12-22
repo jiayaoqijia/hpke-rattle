@@ -1,0 +1,105 @@
+// Copyright 2026 The hpke-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Bob makes a key pair, Alice seals two messages to his public key, and Bob opens them. `round_trip` proves that
+//! this always works, whatever the keys and messages.
+
+#![targets("x86_64-linux")]
+
+use hpke::aead::{AeadCtxR, AeadCtxS, ChaCha20Poly1305};
+use hpke::kem::{EncappedKey, X25519HkdfSha256};
+use hpke::{HpkeError, OpModeR, OpModeS, setup_receiver, setup_sender_with_rng};
+use rand_core::{Infallible, TryCryptoRng, TryRng};
+
+/// A stand-in for the operating system's generator, which gives the same bytes each time. Never use one like it for
+/// real keys.
+#[derive(Clone, Copy)]
+pub struct NotRandom {
+    pub bytes: [u8; 32],
+}
+
+impl TryRng for NotRandom {
+    type Error = Infallible;
+
+    ghost gives_u32 = { λ _ _ _. ⊤ };
+    ghost gives_u64 = { λ _ _ _. ⊤ };
+    ghost gives_bytes = { λ _ _ _. ⊤ };
+    ghost fails = { λ _. ⊥ };
+
+    #[total]
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        Ok(0)
+    }
+
+    #[total]
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        Ok(0)
+    }
+
+    #[total]
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+        for i in 0..dst.len() {
+            dst[i] = self.bytes[i % 32];
+        }
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for NotRandom {}
+
+/// Whether Bob opens what Alice sealed. The contract says that he always does, in the mode base: if Alice's setup
+/// and her `seal` work, so do Bob's setup and his `open`, and he gets her plaintext.
+#[total]
+pub fn round_trip(bob_ikm: [u8; 32], alice_bytes: [u8; 32], info: &[u8], plaintext: &[u8], aad: &[u8]) -> bool
+    ensures { result ≡ true }
+{
+    let (bob_secret, bob_public) = X25519HkdfSha256::derive_keypair(&bob_ikm);
+    let mut rng = NotRandom { bytes: alice_bytes };
+    let sent: Result<(EncappedKey, AeadCtxS<ChaCha20Poly1305>), HpkeError> =
+        setup_sender_with_rng::<ChaCha20Poly1305, NotRandom>(&OpModeS::Base, &bob_public, info, &mut rng);
+    match sent {
+        Err(_) => true,
+        Ok((enc, mut alice)) => match alice.seal(plaintext, aad) {
+            Err(_) => true,
+            Ok(ciphertext) => {
+                let got: Result<AeadCtxR<ChaCha20Poly1305>, HpkeError> =
+                    setup_receiver::<ChaCha20Poly1305>(&OpModeR::Base, &bob_secret, &enc, info);
+                match got {
+                    Err(_) => false,
+                    Ok(mut bob) => match bob.open(&ciphertext, aad) {
+                        Ok(opened) => opened.as_slice() == plaintext,
+                        Err(_) => false,
+                    },
+                }
+            }
+        },
+    }
+}
+
+/// The code of the README.
+#[unconfined]
+fn readme() -> Result<(), HpkeError> {
+    // Bob's key pair, from 32 secret random bytes. These are not random: real ones come from the operating system.
+    let (bob_secret, bob_public) = X25519HkdfSha256::derive_keypair(&[7; 32]);
+
+    // Alice sets up a context to Bob's public key, and seals a message.
+    let mut rng = NotRandom { bytes: [42; 32] };
+    let info = b"example of hpke-rattle";
+    let (enc, mut alice) =
+        setup_sender_with_rng::<ChaCha20Poly1305, NotRandom>(&OpModeS::Base, &bob_public, info, &mut rng)?;
+    let ciphertext = alice.seal(b"Hello, Bob", b"")?;
+
+    // Bob gets `enc` and the ciphertext, and opens it with his context.
+    let mut bob = setup_receiver::<ChaCha20Poly1305>(&OpModeR::Base, &bob_secret, &enc, info)?;
+    let plaintext = bob.open(&ciphertext, b"")?;
+    println!("Bob read: {}", String::from_utf8_lossy(&plaintext));
+    Ok(())
+}
+
+#[unconfined]
+fn main() {
+    if readme().is_err() {
+        println!("the README's code failed");
+    }
+    println!("round trip: {}", round_trip([1; 32], [2; 32], b"info", b"a message", b"aad"));
+}

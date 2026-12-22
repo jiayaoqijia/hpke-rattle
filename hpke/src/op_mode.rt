@@ -1,0 +1,75 @@
+// Copyright 2026 The hpke-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The four modes of section 5: base, psk, auth and auth_psk.
+
+use std::marker::Model;
+
+use crate::HpkeError;
+use crate::kem::{PrivateKey, PublicKey};
+
+/// A pre-shared key and its id. The crate borrows the two, and this copies them.
+#[derive(Clone, Drop)]
+pub struct PskBundle {
+    pub(crate) psk: Vec<u8>,
+    pub(crate) psk_id: Vec<u8>,
+}
+
+impl Model for PskBundle {
+    ghost Value = { List ℕ × List ℕ };
+    ghost PskBundle = { λ psk psk_id. (psk, psk_id) };
+}
+
+impl PskBundle {
+    /// The bundle, if both are empty or neither is, as in the crate.
+    pub fn new(psk: &[u8], psk_id: &[u8]) -> Result<PskBundle, HpkeError>
+        ensures {
+            result ≡ cond (eqb (length psk.now) 0 && eqb (length psk_id.now) 0
+                           || not (eqb (length psk.now) 0) && not (eqb (length psk_id.now) 0))
+              (Ok (psk.now, psk_id.now)) (Err types.InvalidPskBundle)
+        }
+    {
+        if (psk.len() == 0 && psk_id.len() == 0) || (psk.len() != 0 && psk_id.len() != 0) {
+            let mut kept = PskBundle { psk: Vec::new(), psk_id: Vec::new() };
+            crate::kdf::append(&mut kept.psk, psk);
+            crate::kdf::append(&mut kept.psk_id, psk_id);
+            Ok(kept)
+        } else {
+            Err(HpkeError::InvalidPskBundle)
+        }
+    }
+}
+
+/// The sender's mode. In the modes auth and auth_psk it holds the sender's key pair.
+#[derive(Clone, Drop)]
+pub enum OpModeS {
+    Base,
+    Psk(PskBundle),
+    Auth((PrivateKey, PublicKey)),
+    AuthPsk((PrivateKey, PublicKey), PskBundle),
+}
+
+impl Model for OpModeS {
+    ghost Value = { specs.ModeS };
+    ghost Base = { record { id = 0; psk = []; psk_id = []; sender = None } };
+    ghost Psk = { λ bundle. record { id = 1; psk = bundle.0; psk_id = bundle.1; sender = None } };
+    ghost Auth = { λ keys. record { id = 2; psk = []; psk_id = []; sender = Some keys } };
+    ghost AuthPsk = { λ keys bundle. record { id = 3; psk = bundle.0; psk_id = bundle.1; sender = Some keys } };
+}
+
+/// The receiver's mode. In the modes auth and auth_psk it holds the sender's public key.
+#[derive(Clone, Drop)]
+pub enum OpModeR {
+    Base,
+    Psk(PskBundle),
+    Auth(PublicKey),
+    AuthPsk(PublicKey, PskBundle),
+}
+
+impl Model for OpModeR {
+    ghost Value = { specs.ModeR };
+    ghost Base = { record { id = 0; psk = []; psk_id = []; sender = None } };
+    ghost Psk = { λ bundle. record { id = 1; psk = bundle.0; psk_id = bundle.1; sender = None } };
+    ghost Auth = { λ key. record { id = 2; psk = []; psk_id = []; sender = Some key } };
+    ghost AuthPsk = { λ key bundle. record { id = 3; psk = bundle.0; psk_id = bundle.1; sender = Some key } };
+}
